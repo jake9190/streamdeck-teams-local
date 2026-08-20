@@ -35,6 +35,7 @@ public sealed class TeamsAutomation : IDisposable
     private AutomationElement? _meetingWindow;
     private AutomationElement? _selfVideo; // local participant's video tile (for hand-raised reads)
     private long _selfVideoRetryAfter;     // tick before which we skip re-walking for a missing self tile
+    private bool _raiseButtonTracksState;  // true after this meeting's button has exposed "Lower hand"
     private bool _windowIsPreJoin;         // whether the resolved window is the pre-join screen
     private int _missCount;
 
@@ -221,6 +222,8 @@ public sealed class TeamsAutomation : IDisposable
             }
             catch { /* window gone */ }
             _meetingWindow = null;
+            _selfVideo = null;
+            _raiseButtonTracksState = false;
             _controls.Clear();
         }
 
@@ -228,6 +231,8 @@ public sealed class TeamsAutomation : IDisposable
         if (found is not null)
         {
             _meetingWindow = found;
+            _selfVideo = null;
+            _raiseButtonTracksState = false;
             _controls.Clear(); // new window -> control elements are new
         }
         return _meetingWindow;
@@ -412,14 +417,17 @@ public sealed class TeamsAutomation : IDisposable
     }
 
     /// <summary>
-    /// Reads whether the local hand is raised. Teams does not expose this on the raise-hand button
-    /// (its Name never changes), but the self-video tile's Name gains "Hand raised" when up. Returns
-    /// null when the self tile can't be found, so the caller keeps the last/optimistic value.
+    /// Reads whether the local hand is raised. Teams variants expose this either as a toggle/dynamic
+    /// Name on the toolbar button or as "Hand raised" on the local video tile. Returns null when no
+    /// authoritative signal is available, so the caller keeps the last/optimistic value.
     /// </summary>
     private bool? ReadHandRaised(AutomationElement window)
     {
         try
         {
+            var buttonState = ReadRaiseHandButton(window);
+            if (buttonState is not null) return buttonState;
+
             var tile = SelfVideoTile(window);
             if (tile is null) return null;
             var name = tile.Current.Name;
@@ -429,10 +437,38 @@ public sealed class TeamsAutomation : IDisposable
         catch { _selfVideo = null; return null; }
     }
 
+    private bool? ReadRaiseHandButton(AutomationElement window)
+    {
+        try
+        {
+            var button = GetControl(window, "raisehands-button");
+            if (button is null) return null;
+
+            if (button.TryGetCurrentPattern(TogglePattern.Pattern, out var pattern))
+                return ((TogglePattern)pattern).Current.ToggleState == ToggleState.On;
+
+            var name = button.Current.Name;
+            if (string.IsNullOrEmpty(name)) return null;
+            if (name.IndexOf("lower hand", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                _raiseButtonTracksState = true;
+                return true;
+            }
+
+            // Some Teams builds always label this button "Raise hand", even while raised. Only
+            // trust that label as false after this meeting's button has demonstrated it is dynamic.
+            return _raiseButtonTracksState
+                && name.IndexOf("raise hand", StringComparison.OrdinalIgnoreCase) >= 0
+                    ? false
+                    : null;
+        }
+        catch { return null; }
+    }
+
     /// <summary>
-    /// The local participant's video tile (an Image whose Name starts with "Myself video"). Cached
-    /// and re-validated cheaply by name; only re-found (a scoped Image search) when the cache goes
-    /// stale, so the per-poll cost is one property read in the common case.
+    /// The local participant's video tile. Teams has exposed this as both an Image named "Myself
+    /// video..." and a group/pane whose video-tile Name identifies the participant as "(You)".
+    /// Cached and re-validated cheaply by name; only re-found when the cache goes stale.
     /// </summary>
     private AutomationElement? SelfVideoTile(AutomationElement window)
     {
@@ -440,7 +476,7 @@ public sealed class TeamsAutomation : IDisposable
         {
             try
             {
-                if (_selfVideo.Current.Name.StartsWith("Myself video", StringComparison.OrdinalIgnoreCase))
+                if (IsSelfVideoName(_selfVideo.Current.Name))
                     return _selfVideo;
             }
             catch { }
@@ -454,16 +490,20 @@ public sealed class TeamsAutomation : IDisposable
 
         try
         {
-            var images = window.FindAll(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image));
-            foreach (AutomationElement img in images)
+            var tiles = window.FindAll(TreeScope.Descendants,
+                new OrCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Pane),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)));
+            foreach (AutomationElement tile in tiles)
             {
                 try
                 {
-                    if (img.Current.Name.StartsWith("Myself video", StringComparison.OrdinalIgnoreCase))
+                    if (IsSelfVideoName(tile.Current.Name))
                     {
-                        _selfVideo = img;
-                        return img;
+                        _selfVideo = tile;
+                        return tile;
                     }
                 }
                 catch { }
@@ -474,6 +514,12 @@ public sealed class TeamsAutomation : IDisposable
         _selfVideoRetryAfter = Environment.TickCount64 + SelfTileRefindCooldownMs;
         return null;
     }
+
+    private static bool IsSelfVideoName(string? name) =>
+        !string.IsNullOrEmpty(name)
+        && (name.StartsWith("Myself video", StringComparison.OrdinalIgnoreCase)
+            || (name.IndexOf("video", StringComparison.OrdinalIgnoreCase) >= 0
+                && name.IndexOf("(You)", StringComparison.OrdinalIgnoreCase) >= 0));
 
     /// <summary>
     /// Finds a descendant control whose Name contains <paramref name="nameSubstring"/> (used for the

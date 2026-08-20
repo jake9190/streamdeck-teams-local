@@ -105,7 +105,7 @@ Confirmed against a live new-Teams meeting:
 | --- | --- | --- | --- |
 | Microphone | `microphone-button` | Invoke | Name contains `unmute` ⇒ muted |
 | Camera | `video-button` | Invoke | Name contains `camera on` ⇒ camera off |
-| Raise hand | `raisehands-button` | Invoke | Name contains `lower` ⇒ raised |
+| Raise hand | `raisehands-button` | Invoke | Toggle state or dynamic Name when available; otherwise local video tile contains `Hand raised` |
 | Share | `share-button` | Invoke | Name contains `stop` ⇒ sharing |
 | Leave | `hangup-button` | Invoke | — |
 | React | `reaction-menu-button` | **ExpandCollapse** | opens the reaction flyout |
@@ -115,6 +115,10 @@ Reaction flyout items (support `InvokePattern`):
 
 > State detection relies on English control names. Localized Teams builds would need
 > the keyword table extended.
+
+Some Teams builds keep the raise-hand button Name fixed at `Raise hand`. The plugin only
+trusts that label after the same meeting has exposed `Lower hand`; otherwise it reads the
+local video tile (`Myself video...` or a video tile marked `(You)`) to avoid a false reset.
 
 ## Icons
 
