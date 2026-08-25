@@ -40,7 +40,10 @@ process barely uses CPU and the meeting-window probe runs far less often.
 1. Determine whether Teams is running (process check for `ms-teams` / `msteams`).
 2. Resolve the **meeting window**: a top-level window owned by a Teams process that
    contains a `hangup-button` (in-meeting) or a `prejoin-join-button` (pre-join). The
-   resolved window is cached and re-validated cheaply on subsequent polls.
+   resolver prefers windows with an enabled microphone or camera control, since Teams
+   can leave a stale window whose state controls are disabled while its Leave button
+   remains enabled. The resolved window is cached and re-validated cheaply on subsequent
+   polls.
 3. Read control state from the cached window by inspecting each toolbar button's
    `Name` (see the keyword table below). Each toolbar element is cached so a poll
    does not re-walk the UIA tree.
@@ -69,6 +72,9 @@ leaky managed client off the always-running idle path.
   value is kept rather than being reset.
 - **Element cache invalidation.** The control cache is cleared whenever the meeting
   window changes, and individual stale elements are re-found on demand.
+- **Multiple meeting windows.** A cached meeting remains valid only while its microphone
+   or camera control is enabled. Meetings with disabled state controls are fallback
+   candidates and cannot override a live window with enabled state controls.
 
 ## Presses
 

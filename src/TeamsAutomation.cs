@@ -252,9 +252,14 @@ public sealed class TeamsAutomation : IDisposable
     }
 
     private bool IsActiveMeetingWindow(AutomationElement window) =>
-        GetControl(window, "hangup-button") is not null
-        || GetControl(window, "microphone-button") is not null
-        || GetControl(window, "video-button") is not null;
+        IsEnabled(GetControl(window, "microphone-button"))
+        || IsEnabled(GetControl(window, "video-button"));
+
+    private static bool IsEnabled(AutomationElement? element)
+    {
+        try { return element?.Current.IsEnabled == true; }
+        catch { return false; }
+    }
 
     private AutomationElement? FindMeetingWindow(HashSet<int> teamsPids)
     {
@@ -286,13 +291,16 @@ public sealed class TeamsAutomation : IDisposable
 
         var automation = ComAutomation;
         object? hangupCond = null, microphoneCond = null, videoCond = null;
-        object? meetingCond = null, meetingOrVideoCond = null, prejoinCond = null, anyCond = null;
+        object? microphoneOrVideoCond = null, meetingCond = null, meetingOrVideoCond = null;
+        object? prejoinCond = null, anyCond = null;
+        IntPtr disabledMeetingHwnd = IntPtr.Zero;
         IntPtr preJoinHwnd = IntPtr.Zero;
         try
         {
             hangupCond = automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, "hangup-button");
             microphoneCond = automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, "microphone-button");
             videoCond = automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, "video-button");
+            microphoneOrVideoCond = automation.CreateOrCondition(microphoneCond, videoCond);
             meetingCond = automation.CreateOrCondition(hangupCond, microphoneCond);
             meetingOrVideoCond = automation.CreateOrCondition(meetingCond, videoCond);
             prejoinCond = automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, "prejoin-join-button");
@@ -302,6 +310,7 @@ public sealed class TeamsAutomation : IDisposable
             {
                 IUIAutomationElement? container = null;
                 IUIAutomationElement? match = null;
+                IUIAutomationElement? stateControl = null;
                 try
                 {
                     container = automation.ElementFromHandle(hwnd);
@@ -320,12 +329,16 @@ public sealed class TeamsAutomation : IDisposable
                     var aid = match.GetCurrentPropertyValue(UIA_AutomationIdPropertyId) as string;
                     if (string.Equals(aid, "prejoin-join-button", StringComparison.Ordinal))
                         preJoinHwnd = hwnd;   // remember pre-join, keep scanning for a real meeting
+                    else if ((stateControl = container.FindFirst(UiaTreeScope.Descendants,
+                        microphoneOrVideoCond))?.GetCurrentPropertyValue(UIA_IsEnabledPropertyId) is true)
+                        return (hwnd, false); // an enabled toolbar signal identifies the live meeting
                     else
-                        return (hwnd, false); // any active-meeting toolbar signal always wins
+                        disabledMeetingHwnd = hwnd; // stale/disabled meeting; use only if nothing live exists
                 }
                 catch { /* window vanished mid-probe */ }
                 finally
                 {
+                    if (stateControl is not null) Marshal.ReleaseComObject(stateControl);
                     if (match is not null) Marshal.ReleaseComObject(match);
                     if (container is not null) Marshal.ReleaseComObject(container);
                 }
@@ -338,11 +351,13 @@ public sealed class TeamsAutomation : IDisposable
             if (prejoinCond is not null) Marshal.ReleaseComObject(prejoinCond);
             if (meetingOrVideoCond is not null) Marshal.ReleaseComObject(meetingOrVideoCond);
             if (meetingCond is not null) Marshal.ReleaseComObject(meetingCond);
+            if (microphoneOrVideoCond is not null) Marshal.ReleaseComObject(microphoneOrVideoCond);
             if (videoCond is not null) Marshal.ReleaseComObject(videoCond);
             if (microphoneCond is not null) Marshal.ReleaseComObject(microphoneCond);
             if (hangupCond is not null) Marshal.ReleaseComObject(hangupCond);
         }
 
+        if (disabledMeetingHwnd != IntPtr.Zero) return (disabledMeetingHwnd, false);
         return preJoinHwnd == IntPtr.Zero ? (IntPtr.Zero, false) : (preJoinHwnd, true);
     }
 
@@ -1025,6 +1040,7 @@ public sealed class TeamsAutomation : IDisposable
 
     // ---- Focus-free MSAA actuation (COM UI Automation) ----------------------
 
+    private const int UIA_IsEnabledPropertyId = 30010;
     private const int UIA_AutomationIdPropertyId = 30011;
     private const int UIA_LegacyIAccessiblePatternId = 10018;
     private static readonly Guid CLSID_CUIAutomation = new("ff48dba4-60ef-4201-aa87-54103eef594e");
