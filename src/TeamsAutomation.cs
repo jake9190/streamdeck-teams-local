@@ -24,6 +24,7 @@ public sealed class TeamsAutomation : IDisposable
     private const int ReactionSearchBudgetMs = 1500; // max wall-clock spent hunting for a reaction flyout item
     private const int AudioDeviceSearchBudgetMs = 700; // max wall-clock per device selection (bounds the UIA lock hold)
     private const int AudioSelectionConfirmMs = 500; // wait for Teams to apply a semantic device selection
+    private const int PreJoinSelectionAttempts = 3; // absorb Chromium focus/render races within one key press
     private const int SelfTileSearchBudgetMs = 100; // keep hand-state discovery from delaying key presses
     private const int RaiseSettlePollMs = 60;        // poll interval while waiting for Teams' async raise to settle
     private const int RaiseSettleStable = 3;         // consecutive stable polls that mean Teams stopped raising
@@ -777,8 +778,6 @@ public sealed class TeamsAutomation : IDisposable
     /// <summary>
     /// On the pre-join screen, opens the separate microphone/speaker option menus and selects the
     /// configured device in each (the device list items carry the same AutomationId as in-meeting).
-    /// Each picker is a toggle panel that stays open after selection, so it is closed by re-clicking
-    /// its button.
     /// </summary>
     private bool SetAudioDevicesPreJoin(AutomationElement window, IntPtr hwnd, string? micId, string? speakerId, string? micName, string? speakerName)
     {
@@ -790,16 +789,184 @@ public sealed class TeamsAutomation : IDisposable
         return selected;
     }
 
-    /// <summary>Opens a pre-join device picker, selects the configured device, then closes the picker.</summary>
+    /// <summary>Opens a pre-join device picker and selects the configured device with bounded click retries.</summary>
     private bool SelectPreJoinDevice(AutomationElement window, IntPtr hwnd, string buttonName, string deviceId, string? deviceName)
     {
-        if (!ActuateNamed(window, hwnd, buttonName)) return false;
-        Log.Info($"prejoin select '{buttonName}' id={deviceId}");
-        bool selected = SelectAudioDevice(window, deviceId, deviceName);
-        // The picker is a toggle panel that remains open after a selection; re-click to close it.
-        Thread.Sleep(80);
-        ActuateNamed(window, hwnd, buttonName);
-        return selected;
+        for (int attempt = 1; attempt <= PreJoinSelectionAttempts; attempt++)
+        {
+            RestoreForeground(hwnd);
+            if (GetForegroundWindow() != hwnd)
+            {
+                Log.Warn($"could not foreground prejoin window for {buttonName}");
+                return false;
+            }
+
+            var trigger = FindButtonByName(window, buttonName);
+            if (trigger is null)
+            {
+                Log.Warn($"control not found by name: {buttonName} (attempt {attempt})");
+                if (IsForegroundTeams()) SendEscape();
+                Thread.Sleep(40);
+                continue;
+            }
+
+            ExpandCollapsePattern? expand = null;
+            try
+            {
+                if (trigger.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var pattern))
+                {
+                    expand = (ExpandCollapsePattern)pattern;
+                    if (PreJoinTriggerNamesDevice(trigger, deviceName))
+                    {
+                        return ClosePreJoinPicker(expand, null);
+                    }
+                    if (expand.Current.ExpandCollapseState != ExpandCollapseState.Expanded)
+                        expand.Expand();
+                }
+                else if (PreJoinTriggerNamesDevice(trigger, deviceName))
+                {
+                    return true;
+                }
+                else if (!ActuateNamed(window, hwnd, buttonName))
+                {
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"open prejoin picker failed: {buttonName}", ex);
+                return false;
+            }
+
+            Log.Info($"prejoin select '{buttonName}' id={deviceId} attempt={attempt}");
+            var item = FindAudioDeviceItem(window, deviceId, deviceName);
+            if (item is null)
+            {
+                Log.Warn($"prejoin audio device not found: {deviceId} name='{deviceName}' attempt={attempt}");
+                ClosePreJoinPicker(expand, null);
+                continue;
+            }
+
+            try
+            {
+                Thread.Sleep(40);
+                item = FindAudioDeviceItem(window, deviceId, deviceName) ?? item;
+                bool clicked = ClickElement(item);
+                bool itemSelected = clicked && WaitForSelection(item);
+                bool pickerClosed = ClosePreJoinPicker(expand, item);
+                if (pickerClosed
+                    && (itemSelected || WaitForPreJoinDevice(window, trigger, buttonName, deviceName)))
+                    return true;
+
+                Log.Warn($"prejoin audio device selection did not settle: {deviceId} name='{deviceName}' closed={pickerClosed} attempt={attempt}");
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"prejoin audio device selection failed: {deviceId}", ex);
+                ClosePreJoinPicker(expand, item);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool PreJoinTriggerNamesDevice(AutomationElement trigger, string? deviceName)
+    {
+        if (string.IsNullOrEmpty(deviceName)) return false;
+        try { return trigger.Current.Name.IndexOf(deviceName, StringComparison.OrdinalIgnoreCase) >= 0; }
+        catch { return false; }
+    }
+
+    private static bool ClosePreJoinPicker(ExpandCollapsePattern? expand, AutomationElement? item)
+    {
+        if (WaitForPreJoinPickerClosed(expand, item, 40)) return true;
+
+        try { expand?.Collapse(); } catch { }
+        if (WaitForPreJoinPickerClosed(expand, item, 250)) return true;
+
+        try
+        {
+            if (IsForegroundTeams())
+            {
+                SendEscape();
+                if (WaitForPreJoinPickerClosed(expand, item, AudioSelectionConfirmMs)) return true;
+            }
+        }
+        catch { }
+
+        Log.Warn("prejoin audio picker did not close");
+        return false;
+    }
+
+    private static bool WaitForPreJoinPickerClosed(
+        ExpandCollapsePattern? expand, AutomationElement? item, int timeoutMs)
+    {
+        long deadline = Environment.TickCount64 + timeoutMs;
+        do
+        {
+            try
+            {
+                if (expand is not null
+                    && expand.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
+                    return true;
+            }
+            catch { return true; }
+
+            if (item is not null)
+            {
+                try { if (item.Current.IsOffscreen) return true; }
+                catch { return true; }
+            }
+
+            Thread.Sleep(15);
+        }
+        while (Environment.TickCount64 < deadline);
+        return false;
+    }
+
+    private static bool WaitForPreJoinDevice(
+        AutomationElement window, AutomationElement trigger, string buttonName, string? deviceName)
+    {
+        if (string.IsNullOrEmpty(deviceName)) return true;
+
+        string? expectedName = null;
+        try
+        {
+            var currentName = trigger.Current.Name;
+            int separator = currentName.LastIndexOf($", {buttonName}", StringComparison.OrdinalIgnoreCase);
+            int valueStart = currentName.IndexOf(": ", StringComparison.Ordinal);
+            if (valueStart >= 0 && separator > valueStart)
+                expectedName = currentName[..(valueStart + 2)] + deviceName + currentName[separator..];
+        }
+        catch { }
+
+        Condition? expectedCondition = expectedName is null
+            ? null
+            : new PropertyCondition(AutomationElement.NameProperty, expectedName);
+        long deadline = Environment.TickCount64 + AudioSelectionConfirmMs;
+        do
+        {
+            try
+            {
+                var name = trigger.Current.Name;
+                if (!string.IsNullOrEmpty(name)
+                    && name.IndexOf(buttonName, StringComparison.OrdinalIgnoreCase) >= 0
+                    && name.IndexOf(deviceName, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            catch { }
+
+            try
+            {
+                if (expectedCondition is not null
+                    && window.FindFirst(TreeScope.Descendants, expectedCondition) is not null)
+                    return true;
+            }
+            catch { }
+            Thread.Sleep(15);
+        }
+        while (Environment.TickCount64 < deadline);
+        return false;
     }
 
     /// <summary>Candidate control types for a device list entry (used by both the name-fallback
