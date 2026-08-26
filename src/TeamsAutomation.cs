@@ -23,6 +23,8 @@ public sealed class TeamsAutomation : IDisposable
     private const int PressLockTimeoutMs = 3500;     // abandon a press if the UIA lock isn't free within this
     private const int ReactionSearchBudgetMs = 1500; // max wall-clock spent hunting for a reaction flyout item
     private const int AudioDeviceSearchBudgetMs = 700; // max wall-clock per device selection (bounds the UIA lock hold)
+    private const int AudioSelectionConfirmMs = 500; // wait for Teams to apply a semantic device selection
+    private const int SelfTileSearchBudgetMs = 100; // keep hand-state discovery from delaying key presses
     private const int RaiseSettlePollMs = 60;        // poll interval while waiting for Teams' async raise to settle
     private const int RaiseSettleStable = 3;         // consecutive stable polls that mean Teams stopped raising
     private const int RaiseSettleMaxMs = 1200;       // give up waiting for the raise/settle after this
@@ -498,27 +500,37 @@ public sealed class TeamsAutomation : IDisposable
             _selfVideo = null;
         }
 
-        // The self tile is often absent (camera off, no video), so a full descendant Image walk
-        // would otherwise run on every poll for the whole meeting. Back off between misses so a
-        // missing tile costs nothing on most polls.
+        // The self tile is often absent (camera off, no video), so back off between misses and
+        // bound each incremental walk. A single FindAll over Teams' Chromium tree can block for
+        // seconds while holding the action lock.
         if (Environment.TickCount64 < _selfVideoRetryAfter) return null;
 
         try
         {
-            var tiles = window.FindAll(TreeScope.Descendants,
-                new OrCondition(
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Pane),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)));
-            foreach (AutomationElement tile in tiles)
+            long deadline = Environment.TickCount64 + SelfTileSearchBudgetMs;
+            var walker = TreeWalker.ControlViewWalker;
+            var pending = new Stack<AutomationElement>();
+            pending.Push(window);
+            while (pending.Count > 0 && Environment.TickCount64 < deadline)
             {
+                var parent = pending.Pop();
+                AutomationElement? tile = null;
                 try
                 {
-                    if (IsSelfVideoName(tile.Current.Name))
+                    tile = walker.GetFirstChild(parent);
+                    while (tile is not null && Environment.TickCount64 < deadline)
                     {
-                        _selfVideo = tile;
-                        return tile;
+                        var type = tile.Current.ControlType;
+                        if ((type == ControlType.Image || type == ControlType.Group
+                            || type == ControlType.Pane || type == ControlType.Custom)
+                            && IsSelfVideoName(tile.Current.Name))
+                        {
+                            _selfVideo = tile;
+                            return tile;
+                        }
+
+                        pending.Push(tile);
+                        tile = walker.GetNextSibling(tile);
                     }
                 }
                 catch { }
@@ -693,9 +705,9 @@ public sealed class TeamsAutomation : IDisposable
     /// Switches the meeting's microphone and/or speaker to the given Windows device ids (each
     /// optional -- null leaves that device unchanged). Opens Teams' audio options panel, selects
     /// the matching device list items by AutomationId (which equals the Core Audio endpoint id),
-    /// then closes the panel. Returns true if at least one device was selected.
+    /// then closes the panel. Returns true only if every configured device was selected.
     /// </summary>
-    public bool SetAudioDevices(string? micDeviceId, string? speakerDeviceId)
+    public bool SetAudioDevices(string? micDeviceId, string? speakerDeviceId, string? savedMicName = null, string? savedSpeakerName = null)
     {
         if (string.IsNullOrEmpty(micDeviceId) && string.IsNullOrEmpty(speakerDeviceId))
         {
@@ -706,7 +718,9 @@ public sealed class TeamsAutomation : IDisposable
         // Resolve the Windows friendly names up front (outside the UIA lock, since Core Audio
         // enumeration is unrelated to UIA) so selection can fall back to matching a device list item
         // by Name when Teams no longer stamps the endpoint id on the item's AutomationId.
-        var (micName, speakerName) = ResolveDeviceNames(micDeviceId, speakerDeviceId);
+        var resolved = ResolveDevices(micDeviceId, speakerDeviceId, savedMicName, savedSpeakerName);
+        micDeviceId = resolved.MicId;
+        speakerDeviceId = resolved.SpeakerId;
 
         if (!Monitor.TryEnter(_uia, PressLockTimeoutMs))
         {
@@ -723,7 +737,8 @@ public sealed class TeamsAutomation : IDisposable
                 // The pre-join screen has no combined audio panel: it has separate "open microphone
                 // options" / "open speaker options" buttons that each open a device list.
                 if (_windowIsPreJoin)
-                    return SetAudioDevicesPreJoin(window, (IntPtr)window.Current.NativeWindowHandle, micDeviceId, speakerDeviceId, micName, speakerName);
+                    return SetAudioDevicesPreJoin(window, (IntPtr)window.Current.NativeWindowHandle,
+                        micDeviceId, speakerDeviceId, resolved.MicName, resolved.SpeakerName);
 
                 var configure = FindIn(window, "audio-button-configure");
                 if (configure is null) { Log.Warn("audio-button-configure not found"); return false; }
@@ -740,9 +755,9 @@ public sealed class TeamsAutomation : IDisposable
                     Invoke(configure);
                 }
 
-                bool any = false;
-                if (!string.IsNullOrEmpty(speakerDeviceId)) any |= SelectAudioDevice(window, speakerDeviceId!, speakerName);
-                if (!string.IsNullOrEmpty(micDeviceId)) any |= SelectAudioDevice(window, micDeviceId!, micName);
+                bool selected = true;
+                if (!string.IsNullOrEmpty(speakerDeviceId)) selected &= SelectAudioDevice(window, speakerDeviceId!, resolved.SpeakerName);
+                if (!string.IsNullOrEmpty(micDeviceId)) selected &= SelectAudioDevice(window, micDeviceId!, resolved.MicName);
 
                 // Close the panel.
                 try
@@ -752,7 +767,7 @@ public sealed class TeamsAutomation : IDisposable
                 }
                 catch { }
 
-                return any;
+                return selected;
             }
             catch (Exception ex) { Log.Error("SetAudioDevices failed", ex); return false; }
         }
@@ -767,12 +782,12 @@ public sealed class TeamsAutomation : IDisposable
     /// </summary>
     private bool SetAudioDevicesPreJoin(AutomationElement window, IntPtr hwnd, string? micId, string? speakerId, string? micName, string? speakerName)
     {
-        bool any = false;
+        bool selected = true;
         if (!string.IsNullOrEmpty(speakerId))
-            any |= SelectPreJoinDevice(window, hwnd, "open speaker options", speakerId!, speakerName);
+            selected &= SelectPreJoinDevice(window, hwnd, "open speaker options", speakerId!, speakerName);
         if (!string.IsNullOrEmpty(micId))
-            any |= SelectPreJoinDevice(window, hwnd, "open microphone options", micId!, micName);
-        return any;
+            selected &= SelectPreJoinDevice(window, hwnd, "open microphone options", micId!, micName);
+        return selected;
     }
 
     /// <summary>Opens a pre-join device picker, selects the configured device, then closes the picker.</summary>
@@ -799,19 +814,46 @@ public sealed class TeamsAutomation : IDisposable
     /// enumeration, so device selection can match a list item by Name when the endpoint-id
     /// AutomationId is absent.
     /// </summary>
-    private static (string? micName, string? speakerName) ResolveDeviceNames(string? micId, string? speakerId)
+    private static (string? MicId, string? SpeakerId, string? MicName, string? SpeakerName) ResolveDevices(
+        string? micId, string? speakerId, string? savedMicName, string? savedSpeakerName)
     {
-        string? micName = null, speakerName = null;
+        string? micName = savedMicName, speakerName = savedSpeakerName;
         try
         {
-            foreach (var e in AudioEndpoints.Enumerate())
+            var endpoints = AudioEndpoints.Enumerate();
+            var activeMic = endpoints.FirstOrDefault(e => e.IsCapture
+                && string.Equals(e.Id, micId, StringComparison.OrdinalIgnoreCase));
+            var activeSpeaker = endpoints.FirstOrDefault(e => !e.IsCapture
+                && string.Equals(e.Id, speakerId, StringComparison.OrdinalIgnoreCase));
+
+            if (activeMic is not null)
             {
-                if (!string.IsNullOrEmpty(micId) && string.Equals(e.Id, micId, StringComparison.OrdinalIgnoreCase)) micName = e.Name;
-                if (!string.IsNullOrEmpty(speakerId) && string.Equals(e.Id, speakerId, StringComparison.OrdinalIgnoreCase)) speakerName = e.Name;
+                micName = activeMic.Name;
+            }
+            else if (!string.IsNullOrEmpty(micId) && !string.IsNullOrEmpty(savedMicName)
+                && endpoints.FirstOrDefault(e => e.IsCapture
+                    && string.Equals(e.Name, savedMicName, StringComparison.OrdinalIgnoreCase)) is { } replacementMic)
+            {
+                Log.Info($"rebound microphone endpoint '{micId}' -> '{replacementMic.Id}' by name '{savedMicName}'");
+                micId = replacementMic.Id;
+                micName = replacementMic.Name;
+            }
+
+            if (activeSpeaker is not null)
+            {
+                speakerName = activeSpeaker.Name;
+            }
+            else if (!string.IsNullOrEmpty(speakerId) && !string.IsNullOrEmpty(savedSpeakerName)
+                && endpoints.FirstOrDefault(e => !e.IsCapture
+                    && string.Equals(e.Name, savedSpeakerName, StringComparison.OrdinalIgnoreCase)) is { } replacementSpeaker)
+            {
+                Log.Info($"rebound speaker endpoint '{speakerId}' -> '{replacementSpeaker.Id}' by name '{savedSpeakerName}'");
+                speakerId = replacementSpeaker.Id;
+                speakerName = replacementSpeaker.Name;
             }
         }
         catch (Exception ex) { Log.Error("resolve device names failed", ex); }
-        return (micName, speakerName);
+        return (micId, speakerId, micName, speakerName);
     }
 
     /// <summary>
@@ -827,26 +869,45 @@ public sealed class TeamsAutomation : IDisposable
         if (item is null)
         {
             Log.Warn($"audio device not found in panel: {deviceId} name='{deviceName}'");
-            DumpMenuItems();
+            DumpDeviceItems(window);
             return false;
         }
 
         try
         {
             Log.Info($"select audio device -> name='{item.Current.Name}' aid='{item.Current.AutomationId}' type={item.Current.ControlType.ProgrammaticName}");
-            // A real click selects the item AND dismisses the picker flyout (the programmatic
-            // Select/Invoke patterns leave the flyout open). Fall back to the patterns if the item
-            // has no on-screen point.
-            if (ClickElement(item)) return true;
             if (item.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sip))
             {
-                ((SelectionItemPattern)sip).Select();
-                return true;
+                var selection = (SelectionItemPattern)sip;
+                if (!selection.Current.IsSelected) selection.Select();
+                if (WaitForSelection(selection)) return true;
             }
-            return Invoke(item);
+
+            if (Invoke(item) && WaitForSelection(item)) return true;
+            if (IsForegroundTeams() && ClickElement(item) && WaitForSelection(item)) return true;
+
+            Log.Warn($"audio device actuation was not confirmed: {deviceId} name='{deviceName}'");
+            return false;
         }
         catch (Exception ex) { Log.Error($"select audio device failed: {deviceId}", ex); return false; }
     }
+
+    private static bool WaitForSelection(SelectionItemPattern selection)
+    {
+        long deadline = Environment.TickCount64 + AudioSelectionConfirmMs;
+        do
+        {
+            try { if (selection.Current.IsSelected) return true; }
+            catch { return false; }
+            Thread.Sleep(15);
+        }
+        while (Environment.TickCount64 < deadline);
+        return false;
+    }
+
+    private static bool WaitForSelection(AutomationElement item)
+        => item.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern)
+            && WaitForSelection((SelectionItemPattern)pattern);
 
     /// <summary>
     /// Locates the audio device list item within a bounded wall-clock budget. The panel renders
@@ -901,27 +962,28 @@ public sealed class TeamsAutomation : IDisposable
         return null;
     }
 
-    /// <summary>Logs every MenuItem/ListItem/RadioButton/ComboBox currently visible under the desktop
-    /// (used to diagnose which control identifies the device picker entries when selection fails).</summary>
-    private static void DumpMenuItems()
+    /// <summary>Logs a bounded sample of selectable items under the Teams window when selection fails.</summary>
+    private static void DumpDeviceItems(AutomationElement window)
     {
         try
         {
-            var scan = AutomationElement.RootElement.FindAll(TreeScope.Descendants,
+            var scan = window.FindAll(TreeScope.Descendants,
                 new OrCondition(
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox)));
-            Log.Info($"--- device picker dump: {scan.Count} item(s) ---");
-            foreach (AutomationElement e in scan)
+            const int maxItems = 40;
+            Log.Info($"--- Teams device picker dump: {scan.Count} item(s), showing at most {maxItems} ---");
+            for (int i = 0; i < Math.Min(scan.Count, maxItems); i++)
             {
+                var e = scan[i];
                 try { Log.Info($"  item aid='{e.Current.AutomationId}' name='{e.Current.Name}' type={e.Current.ControlType.ProgrammaticName}"); }
                 catch { }
             }
-            Log.Info("--- device picker dump end ---");
+            Log.Info("--- Teams device picker dump end ---");
         }
-        catch (Exception ex) { Log.Error("device picker dump failed", ex); }
+        catch (Exception ex) { Log.Error("Teams device picker dump failed", ex); }
     }
 
     // ---- Actions ------------------------------------------------------------

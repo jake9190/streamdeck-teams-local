@@ -126,7 +126,9 @@ public sealed class PluginHost
         {
             string? micId = ReadSetting(settings, "micId");
             string? speakerId = ReadSetting(settings, "speakerId");
-            bool switched = await Task.Run(() => _teams.SetAudioDevices(micId, speakerId));
+            string? micName = ReadSetting(settings, "micName");
+            string? speakerName = ReadSetting(settings, "speakerName");
+            bool switched = await Task.Run(() => _teams.SetAudioDevices(micId, speakerId, micName, speakerName));
             if (switched) await _sd.ShowOkAsync(context); else await _sd.ShowAlertAsync(context);
             return;
         }
