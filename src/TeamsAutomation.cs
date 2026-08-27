@@ -484,8 +484,8 @@ public sealed class TeamsAutomation : IDisposable
     }
 
     /// <summary>
-    /// The local participant's video tile. Teams has exposed this as both an Image named "Myself
-    /// video..." and a group/pane whose video-tile Name identifies the participant as "(You)".
+    /// The local participant's video tile. Teams has exposed this as an Image or MenuItem named
+    /// "Myself video..." and as a group/pane whose video-tile Name identifies the participant as "(You)".
     /// Cached and re-validated cheaply by name; only re-found when the cache goes stale.
     /// </summary>
     private AutomationElement? SelfVideoTile(AutomationElement window)
@@ -522,7 +522,8 @@ public sealed class TeamsAutomation : IDisposable
                     while (tile is not null && Environment.TickCount64 < deadline)
                     {
                         var type = tile.Current.ControlType;
-                        if ((type == ControlType.Image || type == ControlType.Group
+                        if ((type == ControlType.Image || type == ControlType.MenuItem
+                            || type == ControlType.Group
                             || type == ControlType.Pane || type == ControlType.Custom)
                             && IsSelfVideoName(tile.Current.Name))
                         {
@@ -1185,6 +1186,7 @@ public sealed class TeamsAutomation : IDisposable
         IntPtr previousForeground = restoreFocus ? GetForegroundWindow() : IntPtr.Zero;
         IntPtr[] windowOrder = restoreFocus ? CaptureWindowOrder() : Array.Empty<IntPtr>();
         bool result = false;
+        bool deferRestore = d.Kind == ActionKind.Reaction;
         bool locked = false;
         try
         {
@@ -1214,7 +1216,7 @@ public sealed class TeamsAutomation : IDisposable
                     ActionKind.ToggleCamera => preJoin
                         ? ActuateNamed(window, hwnd, "turn camera")
                         : InvokeControl(window, "video-button"),
-                    ActionKind.RaiseHand => InvokeControl(window, "raisehands-button"),
+                    ActionKind.RaiseHand => TriggerRaiseHand(window, out deferRestore),
                     ActionKind.ShareScreen => InvokeControl(window, "share-button"),
                     ActionKind.Leave => LeaveMeeting(window),
                     ActionKind.Reaction => SendReaction(window, d.ReactionAutomationId!),
@@ -1232,18 +1234,46 @@ public sealed class TeamsAutomation : IDisposable
             if (locked) Monitor.Exit(_uia);
             if (restoreFocus)
             {
-                // Opening the reaction flyout unavoidably foregrounds Teams, and Teams re-raises its
-                // window asynchronously (sometimes more than once). Restoring inline just races that
-                // raise — the stack flashes back to correct, then Teams pops forward again. So for
-                // reactions we restore on a background thread after Teams settles; every other action
-                // is focus-free and restores inline (a no-op when nothing moved).
-                if (d.Kind == ActionKind.Reaction)
+                // Opening React or using the keyboard fallback can foreground Teams, which may
+                // asynchronously re-raise its window. Defer restoration for those paths until Teams
+                // settles; focus-free toolbar actions can restore inline.
+                if (deferRestore)
                     RestoreWindowOrderDeferred(windowOrder, previousForeground);
                 else
                     RestoreWindowOrder(windowOrder, previousForeground);
             }
         }
         return result;
+    }
+
+    private bool TriggerRaiseHand(AutomationElement window, out bool deferRestore)
+    {
+        deferRestore = false;
+        if (_windowIsPreJoin) return false;
+
+        if (GetControl(window, "raisehands-button") is not null
+            && InvokeControl(window, "raisehands-button"))
+        {
+            Log.Info("raise hand actuated via pinned control");
+            return true;
+        }
+
+        // Opening React or foregrounding Teams can raise its window asynchronously.
+        deferRestore = true;
+        if (TryRaiseHandViaReactionMenu(window))
+        {
+            Log.Info("raise hand actuated via React menu");
+            return true;
+        }
+
+        if (SendRaiseHandShortcut(window))
+        {
+            Log.Info("raise hand actuated via Ctrl+K");
+            return true;
+        }
+
+        Log.Warn("raise hand failed via pinned control, React menu, and Ctrl+K");
+        return false;
     }
 
     private bool InvokeControl(AutomationElement window, string id)
@@ -1326,62 +1356,205 @@ public sealed class TeamsAutomation : IDisposable
 
     private bool SendReaction(AutomationElement window, string reactionId)
     {
-        var react = GetControl(window, "reaction-menu-button");
-        if (react is null) { Log.Warn("reaction-menu-button not found"); return false; }
+        if (!TryOpenReactionFlyout(window, out var expand)) return false;
 
-        // Open the flyout (React supports ExpandCollapse, not Invoke).
-        ExpandCollapsePattern? expand = null;
-        if (react.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var ecp))
-        {
-            expand = (ExpandCollapsePattern)ecp;
-            try { expand.Expand(); } catch { }
-        }
-        else
-        {
-            Invoke(react); // fallback
-        }
-
-        // Poll briefly for the reaction item (it lives in a popup, not the meeting window subtree),
-        // then actuate it with the focus-free MSAA default action via the COM client. Managed
-        // InvokePattern.Invoke foregrounds Teams (its focus change is async and races the window-
-        // order restore in Trigger, leaving Teams stuck in front), so we use the same focus-free
-        // path as the toolbar controls. Bounded by a wall-clock budget, stops the moment the item
-        // is found (whether or not it actuated) so a slow desktop provider can't hold the lock, and
-        // every COM element is released.
         bool ok = false;
-        var automation = ComAutomation;
-        object? idCond = null;
-        IUIAutomationElement? root = null;
         try
         {
-            idCond = automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, reactionId);
-            root = automation.GetRootElement();
-            long deadline = Environment.TickCount64 + ReactionSearchBudgetMs;
-            while (!ok && Environment.TickCount64 < deadline)
+            // Poll briefly for the reaction item (it lives in a popup, not the meeting window
+            // subtree), then actuate it with the focus-free MSAA default action via the COM client.
+            var automation = ComAutomation;
+            object? idCond = null;
+            IUIAutomationElement? root = null;
+            try
             {
-                IUIAutomationElement? target = null;
-                try { target = root.FindFirst(UiaTreeScope.Descendants, idCond); }
-                catch { }
-                if (target is not null)
+                idCond = automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, reactionId);
+                root = automation.GetRootElement();
+                long deadline = Environment.TickCount64 + ReactionSearchBudgetMs;
+                while (!ok && Environment.TickCount64 < deadline)
                 {
-                    try { ok = ComDoDefaultAction(target); }
-                    finally { Marshal.ReleaseComObject(target); }
-                    break; // found the item; never keep walking the desktop
+                    IUIAutomationElement? target = null;
+                    try { target = root.FindFirst(UiaTreeScope.Descendants, idCond); }
+                    catch { }
+                    if (target is not null)
+                    {
+                        try { ok = ComDoDefaultAction(target); }
+                        finally { Marshal.ReleaseComObject(target); }
+                        break; // found the item; never keep walking the desktop
+                    }
+                    Thread.Sleep(15);
                 }
+            }
+            catch (Exception ex) { Log.Error($"reaction search failed: {reactionId}", ex); }
+            finally
+            {
+                if (root is not null) Marshal.ReleaseComObject(root);
+                if (idCond is not null) Marshal.ReleaseComObject(idCond);
+            }
+
+            if (!ok) Log.Warn($"reaction item not found or not actionable: {reactionId}");
+            return ok;
+        }
+        finally
+        {
+            CloseReactionFlyout(expand);
+        }
+    }
+
+    private bool TryRaiseHandViaReactionMenu(AutomationElement window)
+    {
+        var visibleBefore = VisibleRaiseHandCommands();
+        if (!TryOpenReactionFlyout(window, out var expand)) return false;
+
+        try
+        {
+            long deadline = Environment.TickCount64 + ReactionSearchBudgetMs;
+            while (Environment.TickCount64 < deadline)
+            {
+                AutomationElementCollection candidates;
+                try { candidates = FindRaiseHandCommands(); }
+                catch { Thread.Sleep(15); continue; }
+
+                foreach (AutomationElement candidate in candidates)
+                {
+                    try
+                    {
+                        if (!IsVisibleRaiseHandCommand(candidate)
+                            || visibleBefore.Contains(ElementIdentity(candidate)))
+                            continue;
+
+                        if (ActuateFlyoutItem(candidate)) return true;
+                    }
+                    catch { }
+                }
+
                 Thread.Sleep(15);
             }
         }
-        catch (Exception ex) { Log.Error($"reaction search failed: {reactionId}", ex); }
         finally
         {
-            if (root is not null) Marshal.ReleaseComObject(root);
-            if (idCond is not null) Marshal.ReleaseComObject(idCond);
+            CloseReactionFlyout(expand);
         }
 
-        if (!ok) Log.Warn($"reaction item not found or not actionable: {reactionId}");
+        Log.Warn("Raise/Lower hand item not found or not actionable in React menu");
+        return false;
+    }
 
-        CloseReactionFlyout(expand);
-        return ok;
+    private static HashSet<string> VisibleRaiseHandCommands()
+    {
+        var identities = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            foreach (AutomationElement candidate in FindRaiseHandCommands())
+            {
+                try
+                {
+                    if (IsVisibleRaiseHandCommand(candidate))
+                        identities.Add(ElementIdentity(candidate));
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return identities;
+    }
+
+    private static AutomationElementCollection FindRaiseHandCommands()
+    {
+        var command = new OrCondition(
+            new PropertyCondition(AutomationElement.AutomationIdProperty, "raisehands-button"),
+            new PropertyCondition(AutomationElement.NameProperty, "Raise"),
+            new PropertyCondition(AutomationElement.NameProperty, "Raise hand"),
+            new PropertyCondition(AutomationElement.NameProperty, "Raise your hand"),
+            new PropertyCondition(AutomationElement.NameProperty, "Lower"),
+            new PropertyCondition(AutomationElement.NameProperty, "Lower hand"),
+            new PropertyCondition(AutomationElement.NameProperty, "Lower your hand"));
+        var controlType = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem));
+        return AutomationElement.RootElement.FindAll(TreeScope.Descendants,
+            new AndCondition(command, controlType));
+    }
+
+    private static bool IsVisibleRaiseHandCommand(AutomationElement candidate)
+    {
+        var current = candidate.Current;
+        if (!current.IsEnabled || current.IsOffscreen) return false;
+        if (string.Equals(current.AutomationId, "raisehands-button", StringComparison.Ordinal))
+            return true;
+
+        var name = current.Name;
+        return name is not null
+            && (name.Equals("Raise", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Raise hand", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Raise your hand", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Lower", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Lower hand", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Lower your hand", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string ElementIdentity(AutomationElement element)
+    {
+        try
+        {
+            var runtimeId = element.GetRuntimeId();
+            if (runtimeId.Length > 0) return string.Join(',', runtimeId);
+        }
+        catch { }
+
+        var current = element.Current;
+        return $"{current.ProcessId}|{current.AutomationId}|{current.Name}|{current.BoundingRectangle}";
+    }
+
+    private bool ActuateFlyoutItem(AutomationElement target)
+    {
+        var id = target.Current.AutomationId;
+        if (!string.IsNullOrEmpty(id))
+        {
+            try
+            {
+                var walker = TreeWalker.ControlViewWalker;
+                for (AutomationElement? ancestor = target; ancestor is not null;
+                     ancestor = walker.GetParent(ancestor))
+                {
+                    IntPtr hwnd = (IntPtr)ancestor.Current.NativeWindowHandle;
+                    if (hwnd != IntPtr.Zero && ComActuate(hwnd, id)) return true;
+                }
+            }
+            catch { }
+        }
+        return Invoke(target);
+    }
+
+    private static bool SendRaiseHandShortcut(AutomationElement window)
+    {
+        try
+        {
+            IntPtr hwnd = (IntPtr)window.Current.NativeWindowHandle;
+            if (hwnd == IntPtr.Zero) return false;
+            RestoreForeground(hwnd);
+            if (GetForegroundWindow() != hwnd) return false;
+            SendCtrlK();
+            return true;
+        }
+        catch (Exception ex) { Log.Error("Ctrl+K raise hand fallback failed", ex); return false; }
+    }
+
+    private bool TryOpenReactionFlyout(AutomationElement window, out ExpandCollapsePattern? expand)
+    {
+        expand = null;
+        var react = GetControl(window, "reaction-menu-button");
+        if (react is null) { Log.Warn("reaction-menu-button not found"); return false; }
+
+        // React supports ExpandCollapse in current Teams builds; retain Invoke as a fallback.
+        if (react.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var ecp))
+        {
+            expand = (ExpandCollapsePattern)ecp;
+            try { expand.Expand(); return true; }
+            catch { return false; }
+        }
+
+        return Invoke(react);
     }
 
     private static void CloseReactionFlyout(ExpandCollapsePattern? expand)
@@ -1400,6 +1573,8 @@ public sealed class TeamsAutomation : IDisposable
     // ---- Win32 interop ------------------------------------------------------
 
     private const byte VK_ESCAPE = 0x1B;
+    private const byte VK_CONTROL = 0x11;
+    private const byte VK_K = 0x4B;
     private const uint KEYEVENTF_KEYUP = 0x0002;
 
     [DllImport("user32.dll")]
@@ -1454,6 +1629,20 @@ public sealed class TeamsAutomation : IDisposable
     {
         keybd_event(VK_ESCAPE, 0, 0, UIntPtr.Zero);
         keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    }
+
+    private static void SendCtrlK()
+    {
+        try
+        {
+            keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_K, 0, 0, UIntPtr.Zero);
+        }
+        finally
+        {
+            keybd_event(VK_K, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
     }
 
     private static bool IsForegroundTeams()
@@ -1538,7 +1727,8 @@ public sealed class TeamsAutomation : IDisposable
     }
 
     /// <summary>
-    /// Restore the captured window order for an action that unavoidably foregrounds Teams (reactions).
+    /// Restore the captured window order for an action that can foreground Teams (React flyouts or
+    /// keyboard fallback).
     /// Runs on a background thread so it never blocks the press, waits for Teams to actually grab the
     /// foreground and then stop moving windows (rather than racing the async raise and flashing the
     /// stack back), and only restores while Teams — not the user — still holds the foreground.

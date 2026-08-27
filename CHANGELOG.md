@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- Raise/Lower Hand now works when Teams nests it inside the React menu. The plugin tries
+  the pinned toolbar control first, then the nested React command, and finally activates
+  Teams and sends `Ctrl+K` if UI Automation exposes neither control. Existing per-key
+  focus restoration applies to the menu and keyboard fallback paths.
+
 ## [1.2.1] - 2026-06-25
 
 ### Added

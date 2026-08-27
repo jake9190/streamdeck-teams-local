@@ -90,8 +90,22 @@ On `keyDown`:
 
 `Trigger()` records the foreground window before acting and, in a `finally`, restores
 it if Teams stole focus — using `AttachThreadInput` to bypass the Windows foreground
-lock without synthetic keystrokes. The exception is **Leave Meeting**, where a focus
-change is expected.
+lock without synthetic keystrokes. React-flyout and keyboard paths restore after Teams
+finishes raising its window; focus-free toolbar paths restore inline. The exception is
+**Leave Meeting**, where a focus change is expected.
+
+## Raise hand
+
+Raise/Lower Hand uses three paths in order:
+
+1. Invoke a pinned `raisehands-button` through focus-free MSAA.
+2. Open `reaction-menu-button`, find the newly visible enabled `raisehands-button` or an
+   exact English Raise/Lower hand command, actuate it, and close the flyout.
+3. If neither UIA path is available, activate the live meeting and send `Ctrl+K`.
+
+The keyboard fallback intentionally foregrounds Teams. The per-key **Restore previous
+window after pressing** setting controls whether the previous window stack is restored;
+it defaults to enabled. Key-up events for both `K` and Ctrl are always sent.
 
 ## Reactions
 
@@ -99,7 +113,7 @@ Teams has no per-reaction hotkeys, so reactions go through UIA:
 
 1. Find `reaction-menu-button` and open the flyout via **`ExpandCollapsePattern.Expand()`**
    (the React button does **not** support `InvokePattern`).
-2. Poll briefly for the reaction item in the popup and `InvokePattern.Invoke()` it.
+2. Poll briefly for the reaction item in the popup and actuate it through focus-free MSAA.
 3. **Close the flyout** via `ExpandCollapsePattern.Collapse()` (Escape fallback, only if
    Teams holds focus).
 
@@ -125,6 +139,7 @@ Reaction flyout items (support `InvokePattern`):
 Some Teams builds keep the raise-hand button Name fixed at `Raise hand`. The plugin only
 trusts that label after the same meeting has exposed `Lower hand`; otherwise it reads the
 local video tile (`Myself video...` or a video tile marked `(You)`) to avoid a false reset.
+Teams has exposed that tile as both an Image and a MenuItem across client versions.
 
 ## Icons
 
