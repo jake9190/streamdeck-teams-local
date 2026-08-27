@@ -1463,12 +1463,12 @@ public sealed class TeamsAutomation : IDisposable
     {
         var command = new OrCondition(
             new PropertyCondition(AutomationElement.AutomationIdProperty, "raisehands-button"),
-            new PropertyCondition(AutomationElement.NameProperty, "Raise"),
-            new PropertyCondition(AutomationElement.NameProperty, "Raise hand"),
-            new PropertyCondition(AutomationElement.NameProperty, "Raise your hand"),
-            new PropertyCondition(AutomationElement.NameProperty, "Lower"),
-            new PropertyCondition(AutomationElement.NameProperty, "Lower hand"),
-            new PropertyCondition(AutomationElement.NameProperty, "Lower your hand"));
+            new PropertyCondition(AutomationElement.NameProperty, "Raise", PropertyConditionFlags.IgnoreCase),
+            new PropertyCondition(AutomationElement.NameProperty, "Raise hand", PropertyConditionFlags.IgnoreCase),
+            new PropertyCondition(AutomationElement.NameProperty, "Raise your hand", PropertyConditionFlags.IgnoreCase),
+            new PropertyCondition(AutomationElement.NameProperty, "Lower", PropertyConditionFlags.IgnoreCase),
+            new PropertyCondition(AutomationElement.NameProperty, "Lower hand", PropertyConditionFlags.IgnoreCase),
+            new PropertyCondition(AutomationElement.NameProperty, "Lower your hand", PropertyConditionFlags.IgnoreCase));
         var controlType = new OrCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem));
@@ -1551,7 +1551,7 @@ public sealed class TeamsAutomation : IDisposable
         {
             expand = (ExpandCollapsePattern)ecp;
             try { expand.Expand(); return true; }
-            catch { return false; }
+            catch { CloseReactionFlyout(expand); return false; }
         }
 
         return Invoke(react);
