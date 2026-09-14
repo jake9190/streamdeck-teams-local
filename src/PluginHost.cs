@@ -18,6 +18,11 @@ public sealed class PluginHost
     // context -> configured icon type for visible Audio Device keys ("speaker"/"headset"/null).
     private readonly ConcurrentDictionary<string, string?> _audioIconType = new();
 
+    // Keep image writes ordered per key. Snapshot notifications and optimistic updates can overlap,
+    // while SemaphoreSlim does not guarantee ordering among waiters on the shared WebSocket lock.
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _renderLocks = new();
+    private readonly ConcurrentDictionary<string, long> _renderVersions = new();
+
     public PluginHost(StreamDeckConnection sd, TeamsAutomation teams)
     {
         _sd = sd;
@@ -36,7 +41,7 @@ public sealed class PluginHost
                     _visible[e.Context] = d;
                     if (d.Kind == ActionKind.AudioDevice)
                         _audioIconType[e.Context] = ReadSetting(e.Settings, "iconType");
-                    _ = RenderAsync(e.Context, d, _teams.Current);
+                    QueueRender(e.Context, d, _teams.Current);
                 }
                 break;
 
@@ -45,7 +50,7 @@ public sealed class PluginHost
                 {
                     if (updated.Kind == ActionKind.AudioDevice)
                         _audioIconType[e.Context] = ReadSetting(e.Settings, "iconType");
-                    _ = RenderAsync(e.Context, updated, _teams.Current);
+                    QueueRender(e.Context, updated, _teams.Current);
                 }
                 break;
 
@@ -54,6 +59,7 @@ public sealed class PluginHost
                 {
                     _visible.TryRemove(e.Context, out _);
                     _audioIconType.TryRemove(e.Context, out _);
+                    _renderVersions.AddOrUpdate(e.Context, 1, static (_, version) => version + 1);
                 }
                 break;
 
@@ -166,13 +172,25 @@ public sealed class PluginHost
     private void OnSnapshotChanged(TeamsSnapshot snap)
     {
         foreach (var kv in _visible)
-            _ = RenderAsync(kv.Key, kv.Value, snap);
+            QueueRender(kv.Key, kv.Value, snap);
     }
 
-    private async Task RenderAsync(string context, ActionDescriptor d, TeamsSnapshot snap)
+    private void QueueRender(string context, ActionDescriptor d, TeamsSnapshot snap)
     {
+        long version = _renderVersions.AddOrUpdate(context, 1, static (_, current) => current + 1);
+        _ = RenderAsync(context, d, snap, version);
+    }
+
+    private async Task RenderAsync(string context, ActionDescriptor d, TeamsSnapshot snap, long version)
+    {
+        var renderLock = _renderLocks.GetOrAdd(context, static _ => new SemaphoreSlim(1, 1));
+        await renderLock.WaitAsync();
         try
         {
+            if (!_visible.ContainsKey(context)
+                || _renderVersions.GetValueOrDefault(context) != version)
+                return;
+
             string? iconType = d.Kind == ActionKind.AudioDevice
                 ? _audioIconType.GetValueOrDefault(context)
                 : null;
@@ -182,6 +200,10 @@ public sealed class PluginHost
         catch (Exception ex)
         {
             Log.Error($"render failed for {d.Id}", ex);
+        }
+        finally
+        {
+            renderLock.Release();
         }
     }
 }

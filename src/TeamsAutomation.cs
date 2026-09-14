@@ -34,6 +34,7 @@ public sealed class TeamsAutomation : IDisposable
 
     private readonly object _uia = new();        // serialize UIA work across poll + actions
     private readonly object _stateGate = new();
+    private readonly object _publishGate = new();
 
     private AutomationElement? _meetingWindow;
     private AutomationElement? _selfVideo; // local participant's video tile (for hand-raised reads)
@@ -178,26 +179,29 @@ public sealed class TeamsAutomation : IDisposable
 
     private void Publish()
     {
-        TeamsSnapshot snap;
-        lock (_stateGate)
+        lock (_publishGate)
         {
-            snap = new TeamsSnapshot
+            TeamsSnapshot snap;
+            lock (_stateGate)
             {
-                Initialized = _initialized,
-                TeamsRunning = _teamsRunning,
-                MeetingActive = _meetingActive,
-                PreJoin = _preJoin,
-                Muted = _muted,
-                CameraOff = _cameraOff,
-                HandRaised = _handRaised,
-                Sharing = _sharing,
-            };
-        }
+                snap = new TeamsSnapshot
+                {
+                    Initialized = _initialized,
+                    TeamsRunning = _teamsRunning,
+                    MeetingActive = _meetingActive,
+                    PreJoin = _preJoin,
+                    Muted = _muted,
+                    CameraOff = _cameraOff,
+                    HandRaised = _handRaised,
+                    Sharing = _sharing,
+                };
+            }
 
-        if (snap == Current) return;
-        Current = snap;
-        try { SnapshotChanged?.Invoke(snap); }
-        catch (Exception ex) { Log.Error("SnapshotChanged handler threw", ex); }
+            if (snap == Current) return;
+            Current = snap;
+            try { SnapshotChanged?.Invoke(snap); }
+            catch (Exception ex) { Log.Error("SnapshotChanged handler threw", ex); }
+        }
     }
 
     // ---- Meeting window resolution -----------------------------------------
