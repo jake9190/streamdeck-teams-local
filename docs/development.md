@@ -68,8 +68,9 @@ lines such as `[com.local.msteams-local] Plugin connected`.
 ./com.local.msteams-local.sdPlugin/msteams-local.exe --emit-icons
 ```
 
-Icons are committed to the repo so the package is complete without a build, but they
-are fully reproducible from `IconRenderer`/`IconEmitter`.
+The project copies the tracked `imgs` tree into build and publish outputs.
+`--emit-icons` only regenerates Audio Device and category PNGs. The remaining
+button artwork is imported directly and must be kept in source control.
 
 ## Notes / gotchas
 

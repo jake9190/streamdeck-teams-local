@@ -6,11 +6,7 @@ using System.Windows.Media.Imaging;
 namespace MsTeamsLocal;
 
 /// <summary>
-/// Writes the static PNG icon files referenced by the manifest (idle action icons,
-/// key images, and the category icon). The Elgato packaging tool requires PNG, so the
-/// SVG glyphs are rasterized with WPF (already referenced via UseWPF) at the standard
-/// Stream Deck sizes. Reuses <see cref="IconRenderer.GetVisual"/> so the static and
-/// live icons stay visually identical.
+/// Generates the custom Audio Device and category PNGs, preserving imported button artwork.
 /// </summary>
 public static class IconEmitter
 {
@@ -33,61 +29,46 @@ public static class IconEmitter
 
     private static void RenderAll(string pluginRoot)
     {
-        // Idle snapshot: meeting active so action icons render their normal glyph.
-        var idle = new TeamsSnapshot { Initialized = true, TeamsRunning = true, MeetingActive = true };
-
         var imgs = Path.Combine(pluginRoot, "imgs");
-        if (Directory.Exists(imgs)) Directory.Delete(imgs, recursive: true);
-
-        foreach (var d in ActionCatalog.All)
+        var dir = Path.Combine(imgs, "actions", "audio-device");
+        RenderPng("icon", 20, Path.Combine(dir, "icon.png"));
+        RenderPng("icon", 40, Path.Combine(dir, "icon@2x.png"));
+        foreach (var name in new[] { "key", "speaker", "headset" })
         {
-            var v = IconRenderer.GetVisual(d, idle);
-            var dir = Path.Combine(imgs, "actions", d.Id);
-            RenderPng(v, 20, Path.Combine(dir, "icon.png"));      // action list icon
-            RenderPng(v, 40, Path.Combine(dir, "icon@2x.png"));
-            RenderPng(v, 72, Path.Combine(dir, "key.png"));       // default key image
-            RenderPng(v, 144, Path.Combine(dir, "key@2x.png"));
+            var disabled = name == "key" ? "disabled" : name + "-disabled";
+            foreach (var (size, suffix) in new[] { (72, ".png"), (144, "@2x.png") })
+            {
+                RenderPng(name, size, Path.Combine(dir, name + suffix));
+                RenderPng(name, size, Path.Combine(dir, disabled + suffix), disabled: true);
+            }
         }
 
         // Category / plugin icon: Teams-purple tile with the white mic glyph.
-        var mic = IconRenderer.GetVisual(
-            ActionCatalog.All.First(a => a.Kind == ActionKind.ToggleMute), idle);
-        var category = new IconRenderer.IconVisual(CategoryBg, CategoryFg, mic.GlyphPath, false);
         var pluginDir = Path.Combine(imgs, "plugin");
-        RenderPng(category, 28, Path.Combine(pluginDir, "category-icon.png"));
-        RenderPng(category, 56, Path.Combine(pluginDir, "category-icon@2x.png"));
+        RenderPng("category", 28, Path.Combine(pluginDir, "category-icon.png"));
+        RenderPng("category", 56, Path.Combine(pluginDir, "category-icon@2x.png"));
     }
 
-    private static void RenderPng(IconRenderer.IconVisual v, int size, string path)
+    private static void RenderPng(string name, int size, string path, bool disabled = false)
     {
         double s = size / 144.0; // icons are designed in a 144×144 space
-        var bg = ParseColor(v.Background);
-
         var visual = new DrawingVisual();
         using (var dc = visual.RenderOpen())
         {
-            dc.DrawRoundedRectangle(new SolidColorBrush(bg), null,
-                new Rect(6 * s, 6 * s, 132 * s, 132 * s), 28 * s, 28 * s);
-
-            // "F1 " selects the nonzero fill rule (SVG default) for glyphs with holes.
-            // Geometry.Parse returns a frozen geometry, so apply the transform via the
-            // drawing context rather than mutating the geometry.
-            var geometry = Geometry.Parse("F1 " + v.GlyphPath);
-            var transform = new TransformGroup();
-            transform.Children.Add(new ScaleTransform(0.32, 0.32)); // 256-space glyph -> 144 space
-            transform.Children.Add(new TranslateTransform(31, 31));
-            transform.Children.Add(new ScaleTransform(s, s));       // 144 space -> target size
-
-            dc.PushTransform(transform);
-            dc.DrawGeometry(new SolidColorBrush(ParseColor(v.Foreground)), null, geometry);
-            dc.Pop();
-
-            if (v.HandBadge)
+            dc.PushTransform(new ScaleTransform(s, s));
+            if (name == "category")
             {
-                var pen = new Pen(new SolidColorBrush(bg), 3 * s);
-                dc.DrawEllipse(new SolidColorBrush(ParseColor("#FFC53D")), pen,
-                    new Point(112 * s, 32 * s), 9 * s, 9 * s);
+                dc.DrawRoundedRectangle(new SolidColorBrush(ParseColor(CategoryBg)), null,
+                    new Rect(6, 6, 132, 132), 28, 28);
+                dc.PushTransform(new MatrixTransform(0.32, 0, 0, 0.32, 31, 31));
+                dc.DrawGeometry(new SolidColorBrush(ParseColor(CategoryFg)), null, Geometry.Parse("F1 " + MicrophoneFill));
+                dc.Pop();
             }
+            else
+            {
+                DrawAudio(dc, name, disabled);
+            }
+            dc.Pop();
         }
 
         var bitmap = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
@@ -101,4 +82,37 @@ public static class IconEmitter
     }
 
     private static Color ParseColor(string hex) => (Color)ColorConverter.ConvertFromString(hex)!;
+
+    // Phosphor Icons (MIT), 256x256 viewBox.
+    private const string MicrophoneFill = "M80,128V64a48,48,0,0,1,96,0v64a48,48,0,0,1-96,0Zm128,0a8,8,0,0,0-16,0,64,64,0,0,1-128,0,8,8,0,0,0-16,0,80.11,80.11,0,0,0,72,79.6V240a8,8,0,0,0,16,0V207.6A80.11,80.11,0,0,0,208,128Z";
+
+    private static void DrawAudio(DrawingContext dc, string name, bool disabled)
+    {
+        bool listIcon = name == "icon";
+        Brush background = listIcon
+            ? new SolidColorBrush(ParseColor("#1D1E1F"))
+            : new LinearGradientBrush(ParseColor("#3D3E66"), ParseColor("#6264A7"), 90);
+        dc.DrawRectangle(background, null, new Rect(0, 0, 144, 144));
+        var fill = listIcon ? new SolidColorBrush(ParseColor("#DCDCDC")) : Brushes.White;
+        var stroke = new Pen(fill, listIcon ? 11 : 8) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+        bool combined = name is "key" or "icon";
+        dc.PushOpacity(disabled ? 0.3 : 1);
+        if (name == "speaker" || combined)
+        {
+            if (combined) dc.PushTransform(new MatrixTransform(0.56, 0, 0, 0.56, -2, 32));
+            dc.DrawGeometry(fill, null, Geometry.Parse(
+                "M30,52 H45 L68,32 Q76,26 76,36 V108 Q76,118 68,112 L45,92 H30 Q22,92 22,84 V60 Q22,52 30,52 Z"));
+            dc.DrawGeometry(null, stroke, Geometry.Parse("M91,54 Q107,72 91,90 M104,40 Q134,72 104,104"));
+            if (combined) dc.Pop();
+        }
+        if (name == "headset" || combined)
+        {
+            if (combined) dc.PushTransform(new MatrixTransform(0.56, 0, 0, 0.56, 65, 32));
+            dc.DrawGeometry(null, stroke, Geometry.Parse("M28,88 V70 A44,44 0 0 1 116,70 V88"));
+            dc.DrawRoundedRectangle(fill, null, new Rect(24, 71, 27, 46), 10, 10);
+            dc.DrawRoundedRectangle(fill, null, new Rect(93, 71, 27, 46), 10, 10);
+            if (combined) dc.Pop();
+        }
+        dc.Pop();
+    }
 }

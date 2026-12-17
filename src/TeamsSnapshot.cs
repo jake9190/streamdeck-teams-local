@@ -8,6 +8,8 @@ public sealed record TeamsSnapshot
 
     public bool TeamsRunning { get; init; }
     public bool MeetingActive { get; init; }
+    public bool TownHallAttendee { get; init; }
+    public bool ReactionsDisabled { get; init; }
 
     /// <summary>True when Teams is showing the pre-join ("Meeting join…") screen, where mute,
     /// camera and audio-device selection work but the meeting itself hasn't started.</summary>

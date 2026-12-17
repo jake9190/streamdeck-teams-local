@@ -23,8 +23,8 @@ state flicker, and icon-update lag.
 | `Program.cs` | Parse Stream Deck launch args; `--emit-icons` mode; wire up and run. |
 | `StreamDeckConnection.cs` | Stream Deck WebSocket transport (register, receive, `setImage`, `showAlert`, `showOk`). BCL only — `ClientWebSocket` + `System.Text.Json`. |
 | `TeamsAutomation.cs` | The UIA engine: meeting-window discovery, state polling, control invocation, reactions, optimistic state, focus restore. |
-| `IconRenderer.cs` | Builds modern flat SVG key icons and returns them as `data:image/svg+xml;base64`. |
-| `IconEmitter.cs` | Writes the static manifest icon files (idle key icons + category icon). |
+| `IconRenderer.cs` | Selects and caches packaged PNGs as `data:image/png;base64` URIs. |
+| `IconEmitter.cs` | Generates Audio Device and category icons. |
 | `PluginHost.cs` | Tracks visible keys, repaints on state change, handles key presses. |
 | `ActionCatalog.cs` | The set of actions and their UUID suffixes. |
 | `TeamsSnapshot.cs` | Immutable observed-state record. |
@@ -42,7 +42,8 @@ process barely uses CPU and the meeting-window probe runs far less often.
    contains a `hangup-button` (in-meeting) or a `prejoin-join-button` (pre-join). The
    resolver prefers windows with an enabled microphone or camera control, since Teams
    can leave a stale window whose state controls are disabled while its Leave button
-   remains enabled. The resolved window is cached and re-validated cheaply on subsequent
+   remains enabled. Town hall attendee windows with neither media control qualify
+   when both Leave and React are enabled. The resolved window is cached and re-validated on subsequent
    polls.
 3. Read control state from the cached window by inspecting each toolbar button's
    `Name` (see the keyword table below). Each toolbar element is cached so a poll
@@ -113,7 +114,8 @@ Teams has no per-reaction hotkeys, so reactions go through UIA:
 
 1. Find `reaction-menu-button` and open the flyout via **`ExpandCollapsePattern.Expand()`**
    (the React button does **not** support `InvokePattern`).
-2. Poll briefly for the reaction item in the popup and actuate it through focus-free MSAA.
+2. Look for the reaction in the meeting window first, then in a separate popup.
+   Prefer focus-free MSAA and fall back to Invoke for inline buttons without MSAA.
 3. **Close the flyout** via `ExpandCollapsePattern.Collapse()` (Escape fallback, only if
    Teams holds focus).
 
@@ -143,9 +145,8 @@ Teams has exposed that tile as both an Image and a MenuItem across client versio
 
 ## Icons
 
-Live key icons are rendered as inline SVG (rounded-rect background + a Phosphor glyph)
-and sent via `setImage` as a base64 data URI. The static manifest icons (the action
-list icons, default key images, and category icon) must be PNG for the Elgato packaging
-tool, so `IconEmitter` rasterizes the **same** `IconRenderer.GetVisual` output with WPF
-(`DrawingVisual` / `RenderTargetBitmap`) at the standard Stream Deck sizes. Sharing
-`GetVisual` keeps the live and static icons visually identical.
+Each `imgs/actions/<id>` folder contains action-list (`icon`) and default key (`key`)
+PNGs at both resolutions. Live keys use the `@2x` files. Muted, camera off, hand up
+and sharing use `alternate`; unavailable keys use `disabled` or `alternate-disabled`.
+Audio Device also supports `speaker` and `headset` variants. The renderer caches
+each PNG as a base64 data URI for `setImage`.

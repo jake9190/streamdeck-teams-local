@@ -16,8 +16,9 @@ window focus stealing, and live state right on the keys.
 | --- | --- | --- |
 | **Mute / Unmute** | Toggles the meeting microphone | ✅ mic / muted |
 | **Camera On / Off** | Toggles the meeting camera | ✅ camera / off |
-| **Raise / Lower Hand** | Toggles your raised hand | ✅ raised badge |
+| **Raise / Lower Hand** | Toggles your raised hand | ✅ hand up / down |
 | **Share Screen** | Opens the share tray | ✅ sharing |
+| **Audio Device** | Switches to your configured mic and/or speaker | Speaker, headphones, or both |
 | **Leave Meeting** | Leaves the current meeting | — |
 | **Reactions** | Like, Love, Applause, Laugh, Surprised | — |
 
@@ -32,9 +33,9 @@ Highlights:
   with the real state on the next poll.
 - **Stable state.** A debounced poll preserves the last-known state across transient
   UI Automation hiccups, so the keys don't flicker "offline" during a meeting.
-- **Reaction flyout auto-closes** after the reaction is sent, and stays open across a
-  rapid burst of presses so you can spam reactions quickly.
-- **Modern flat icons** rendered as SVG at runtime, with state colours.
+- **Reactions work in Teams town halls** when the organizer enables React, even
+  without microphone or camera controls. The flyout closes after each reaction.
+- **PNG button icons** show live toggle states and dim when unavailable.
 
 ---
 
@@ -120,12 +121,12 @@ streamdeck-teams-local/
 │  ├─ Program.cs                         # entry point + --emit-icons mode
 │  ├─ StreamDeckConnection.cs            # Stream Deck WebSocket protocol
 │  ├─ TeamsAutomation.cs                 # UI Automation engine (poll + actions)
-│  ├─ IconRenderer.cs / IconEmitter.cs   # SVG key icons
+│  ├─ IconRenderer.cs / IconEmitter.cs   # PNG selection and custom icon generation
 │  ├─ PluginHost.cs                      # orchestration
 │  └─ …
 ├─ com.local.msteams-local.sdPlugin/     # the Stream Deck plugin package
 │  ├─ manifest.json                      # action + plugin metadata (tracked)
-│  ├─ imgs/                              # generated key/category icons (tracked)
+│  ├─ imgs/                              # imported and generated icons (tracked)
 │  └─ msteams-local.exe + *.dll          # build output (ignored)
 ├─ build/
 │  ├─ build.ps1                          # publish + emit icons
@@ -151,8 +152,9 @@ Logs are written to `logs/plugin.log` next to the deployed executable. See
 
 ## Troubleshooting
 
-- **Keys look dimmed / "offline".** There's no active Teams meeting, or Teams isn't
-  running. The keys light up once a meeting is detected.
+- **Keys look dimmed / "offline".** Keys dim when Teams isn't running or there's no
+  active meeting. In a town hall attendee view, only Leave and available reactions
+  stay active. Mic, camera, hand, sharing and audio-device keys are disabled.
 - **A reaction does nothing.** Make sure you are in a meeting and the reactions bar is
   available. The plugin opens the React flyout and clicks the reaction via UI
   Automation; localized Teams builds may use different control names.

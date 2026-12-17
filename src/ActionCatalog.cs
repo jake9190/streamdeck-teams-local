@@ -55,7 +55,11 @@ public static class ActionCatalog
     public static bool IsActionable(ActionDescriptor d, TeamsSnapshot s)
     {
         if (!s.TeamsRunning) return false;
-        if (s.MeetingActive) return true;
+        if (s.MeetingActive)
+        {
+            if (d.Kind == ActionKind.Reaction) return !s.ReactionsDisabled;
+            return !s.TownHallAttendee || d.Kind == ActionKind.Leave;
+        }
         if (s.PreJoin)
             return d.Kind is ActionKind.ToggleMute or ActionKind.ToggleCamera or ActionKind.AudioDevice;
         return false;

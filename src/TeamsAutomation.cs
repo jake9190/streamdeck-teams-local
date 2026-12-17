@@ -51,6 +51,8 @@ public sealed class TeamsAutomation : IDisposable
     // Last-known raw control state (preserved across transient read failures).
     private bool _teamsRunning;
     private bool _meetingActive;
+    private bool _townHallAttendee;
+    private bool _reactionsDisabled;
     private bool _preJoin;
     private bool _muted;
     private bool _cameraOff;
@@ -118,6 +120,7 @@ public sealed class TeamsAutomation : IDisposable
         bool teamsRunning = teamsPids.Count > 0;
 
         bool meetingActive, preJoin;
+        bool townHallAttendee = false, reactionsDisabled = false;
         bool muted, cameraOff, handRaised, sharing;
 
         lock (_uia)
@@ -130,6 +133,8 @@ public sealed class TeamsAutomation : IDisposable
                 _missCount++;
                 bool live = _missCount < MissThreshold;
                 meetingActive = _meetingActive && live;
+                townHallAttendee = _townHallAttendee && meetingActive;
+                reactionsDisabled = _reactionsDisabled && meetingActive;
                 preJoin = _preJoin && live;
                 muted = _muted; cameraOff = _cameraOff; handRaised = _handRaised; sharing = _sharing;
             }
@@ -146,6 +151,12 @@ public sealed class TeamsAutomation : IDisposable
                     cameraOff = ReadNamedBool(window, "turn camera", "camera on") ?? _cameraOff;
                     handRaised = false;
                     sharing = false;
+                }
+                else if (HasNoMediaControls(window) && IsEnabled(GetControl(window, "hangup-button")))
+                {
+                    townHallAttendee = true;
+                    reactionsDisabled = !IsEnabled(GetControl(window, "reaction-menu-button"));
+                    muted = cameraOff = handRaised = sharing = false;
                 }
                 else
                 {
@@ -164,6 +175,8 @@ public sealed class TeamsAutomation : IDisposable
         {
             _teamsRunning = teamsRunning;
             _meetingActive = meetingActive;
+            _townHallAttendee = townHallAttendee;
+            _reactionsDisabled = reactionsDisabled;
             _preJoin = preJoin;
 
             // Apply real reads unless an optimistic hold is still active for that control.
@@ -189,6 +202,8 @@ public sealed class TeamsAutomation : IDisposable
                     Initialized = _initialized,
                     TeamsRunning = _teamsRunning,
                     MeetingActive = _meetingActive,
+                    TownHallAttendee = _townHallAttendee,
+                    ReactionsDisabled = _reactionsDisabled,
                     PreJoin = _preJoin,
                     Muted = _muted,
                     CameraOff = _cameraOff,
@@ -258,9 +273,19 @@ public sealed class TeamsAutomation : IDisposable
         return found;
     }
 
-    private bool IsActiveMeetingWindow(AutomationElement window) =>
-        IsEnabled(GetControl(window, "microphone-button"))
-        || IsEnabled(GetControl(window, "video-button"));
+    private bool HasNoMediaControls(AutomationElement window) =>
+        GetControl(window, "microphone-button") is null && GetControl(window, "video-button") is null;
+
+    private bool IsActiveMeetingWindow(AutomationElement window)
+    {
+        var mic = GetControl(window, "microphone-button");
+        if (IsEnabled(mic)) return true;
+        var video = GetControl(window, "video-button");
+        // Town hall attendees have no media controls. Disabled controls can indicate a stale call.
+        return IsEnabled(video) || (mic is null && video is null
+            && IsEnabled(GetControl(window, "hangup-button"))
+            && IsEnabled(GetControl(window, "reaction-menu-button")));
+    }
 
     private static bool IsEnabled(AutomationElement? element)
     {
@@ -299,7 +324,7 @@ public sealed class TeamsAutomation : IDisposable
         var automation = ComAutomation;
         object? hangupCond = null, microphoneCond = null, videoCond = null;
         object? microphoneOrVideoCond = null, meetingCond = null, meetingOrVideoCond = null;
-        object? prejoinCond = null, anyCond = null;
+        object? prejoinCond = null, anyCond = null, reactionCond = null;
         IntPtr disabledMeetingHwnd = IntPtr.Zero;
         IntPtr preJoinHwnd = IntPtr.Zero;
         try
@@ -340,7 +365,17 @@ public sealed class TeamsAutomation : IDisposable
                         microphoneOrVideoCond))?.GetCurrentPropertyValue(UIA_IsEnabledPropertyId) is true)
                         return (hwnd, false); // an enabled toolbar signal identifies the live meeting
                     else
+                    {
+                        if (stateControl is null && aid == "hangup-button"
+                            && match.GetCurrentPropertyValue(UIA_IsEnabledPropertyId) is true)
+                        {
+                            reactionCond ??= automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, "reaction-menu-button");
+                            stateControl = container.FindFirst(UiaTreeScope.Descendants, reactionCond);
+                            if (stateControl?.GetCurrentPropertyValue(UIA_IsEnabledPropertyId) is true)
+                                return (hwnd, false);
+                        }
                         disabledMeetingHwnd = hwnd; // stale/disabled meeting; use only if nothing live exists
+                    }
                 }
                 catch { /* window vanished mid-probe */ }
                 finally
@@ -354,6 +389,7 @@ public sealed class TeamsAutomation : IDisposable
         catch (Exception ex) { Log.Error("COM meeting window search failed", ex); }
         finally
         {
+            if (reactionCond is not null) Marshal.ReleaseComObject(reactionCond);
             if (anyCond is not null) Marshal.ReleaseComObject(anyCond);
             if (prejoinCond is not null) Marshal.ReleaseComObject(prejoinCond);
             if (meetingOrVideoCond is not null) Marshal.ReleaseComObject(meetingOrVideoCond);
@@ -1365,16 +1401,19 @@ public sealed class TeamsAutomation : IDisposable
         bool ok = false;
         try
         {
-            // Poll briefly for the reaction item (it lives in a popup, not the meeting window
-            // subtree), then actuate it with the focus-free MSAA default action via the COM client.
+            // Town halls render the flyout inline; other Teams builds use a separate popup.
             var automation = ComAutomation;
             object? idCond = null;
             IUIAutomationElement? root = null;
             try
             {
                 idCond = automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, reactionId);
-                root = automation.GetRootElement();
+                root = automation.ElementFromHandle((IntPtr)window.Current.NativeWindowHandle);
+                if (root is null) { Log.Warn("reaction window unavailable"); return false; }
+                bool inline = true;
                 long deadline = Environment.TickCount64 + ReactionSearchBudgetMs;
+                // Never broaden a town hall search to unrelated desktop controls.
+                long popupAfter = HasNoMediaControls(window) ? deadline : Environment.TickCount64 + 200;
                 while (!ok && Environment.TickCount64 < deadline)
                 {
                     IUIAutomationElement? target = null;
@@ -1382,9 +1421,24 @@ public sealed class TeamsAutomation : IDisposable
                     catch { }
                     if (target is not null)
                     {
-                        try { ok = ComDoDefaultAction(target); }
+                        try
+                        {
+                            if (target.GetCurrentPropertyValue(UIA_IsEnabledPropertyId) is true)
+                            {
+                                ok = ComDoDefaultAction(target);
+                                if (!ok && inline && FindIn(window, reactionId) is { } item)
+                                    ok = Invoke(item);
+                            }
+                        }
                         finally { Marshal.ReleaseComObject(target); }
                         break; // found the item; never keep walking the desktop
+                    }
+                    if (inline && popupAfter < deadline && Environment.TickCount64 >= popupAfter)
+                    {
+                        var desktop = automation.GetRootElement();
+                        Marshal.ReleaseComObject(root);
+                        root = desktop;
+                        inline = false;
                     }
                     Thread.Sleep(15);
                 }
